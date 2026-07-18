@@ -1,0 +1,167 @@
+// prisma/schema.prisma
+// Kavach — required models
+// Copy this into your project's schema.prisma and run:
+//   npx prisma migrate dev --name init
+
+generator client {
+  provider = "prisma-client"
+  output   = "../.generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Connection URL now lives in prisma.config.ts (Prisma 7)
+}
+
+// ─── User ─────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  name          String?
+  firstName     String?
+  lastName      String?
+  image         String?
+  username      String?  @unique
+  locale        String?
+  createdAt     DateTime @default(now())
+
+  password           Password?
+  sessions           Session[]
+  accounts           Account[]
+  tokenFamilies      TokenFamily[]
+  verificationTokens VerificationToken[]
+  securityEvents     SecurityEvent[]
+
+  @@index([email])
+}
+
+// ─── Password ─────────────────────────────────────────────────────────────────
+// Separate model — OAuth-only users have no row here
+
+model Password {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  hash      String // Argon2id hash — never store plain text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ─── Session ──────────────────────────────────────────────────────────────────
+
+model Session {
+  id          String   @id @default(cuid())
+  userId      String
+  token       String   @unique // refresh token — raw value
+  tokenFamily String // FK to TokenFamily.id
+  deviceId    String? // persistent per-browser-profile id — one session per device
+  userAgent   String?
+  ipAddress   String?
+  location    String? // "City, CC" from edge geo headers — display only
+  fingerprint String? // SHA-256(userAgent + ipAddress)
+  rotatedAt   DateTime? // set when rotated on refresh; replaying a rotated token = theft
+  lastUsedAt  DateTime @default(now())
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  family TokenFamily @relation(fields: [tokenFamily], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@index([tokenFamily])
+  @@index([userId, deviceId])
+}
+
+// ─── Token Family ─────────────────────────────────────────────────────────────
+// Groups refresh tokens — if one is replayed, the entire family is revoked
+// and all sessions for that user are killed
+
+model TokenFamily {
+  id        String    @id @default(cuid())
+  userId    String
+  createdAt DateTime  @default(now())
+  revokedAt DateTime?
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions Session[]
+
+  @@index([userId])
+}
+
+// ─── OAuth Account ────────────────────────────────────────────────────────────
+// One row per provider per user — a user can have multiple linked accounts
+
+model Account {
+  id                String   @id @default(cuid())
+  userId            String
+  provider          String // "google" | "github" | "facebook" | "apple" | "microsoft" | "linkedin"
+  providerAccountId String // the user's ID in that provider's system
+  createdAt         DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@index([provider, providerAccountId])
+}
+
+// ─── Verification Token ───────────────────────────────────────────────────────
+// Shared across email verification and password reset
+// Raw token is sent to user — only the SHA-256 hash is stored here
+//
+// lastSentAt enforces a per-user cooldown (60s) on resends — this works even
+// against distributed attacks since it's keyed per-user, not per-IP
+
+// ─── Rate Limit ───────────────────────────────────────────────────────────────
+// Fixed-window counters for the database rate limiter. `key` is scoped per
+// action + identifier + window bucket; rows expire and are pruned by the cron.
+// Not tied to a user — cascades nothing.
+
+model RateLimit {
+  key       String   @id
+  count     Int      @default(0)
+  expiresAt DateTime
+
+  @@index([expiresAt])
+}
+
+// ─── Security Event ───────────────────────────────────────────────────────────
+// Audit trail — sign-ins, replay detections, password changes, revocations.
+// Rows cascade with the user (erasure-friendly); wire longer-term retention
+// or external shipping through the events.onSecurityEvent callback.
+
+model SecurityEvent {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String // "signin" | "token_replay" | "password_changed" | ...
+  ipAddress String?
+  userAgent String?
+  metadata  String? // JSON — e.g. {"method":"google"}
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model VerificationToken {
+  id          String    @id @default(cuid())
+  userId      String
+  token       String    @unique // SHA-256 hash of the raw token
+  type        String // "email_verification" | "password_reset" | "email_change"
+  metadata    String? // JSON payload — e.g. {"newEmail":"..."} for email_change
+  expiresAt   DateTime
+  usedAt      DateTime? // set on use — tokens are single-use
+  lastSentAt  DateTime  @default(now()) // when last sent — per-user resend cooldown starts here
+  createdAt   DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@index([token])
+  @@index([lastSentAt])
+}
